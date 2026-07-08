@@ -1,6 +1,6 @@
 # OpenClaw RSS Connector
 
-Read RSS feeds in OpenClaw.
+Read RSS feeds in OpenClaw with automatic scheduling.
 
 ## Quickstart
 
