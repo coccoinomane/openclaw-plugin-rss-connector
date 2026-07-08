@@ -1,0 +1,22 @@
+{
+  "id": "rss-connector",
+  "name": "RSS Connector",
+  "description": "Route-based RSS connector using OpenClaw cron/channel delivery.",
+  "version": "0.1.0",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  },
+  "commandAliases": [
+    {
+      "name": "rss"
+    }
+  ],
+  "activation": {
+    "onStartup": false,
+    "onCommands": [
+      "rss"
+    ]
+  }
+}

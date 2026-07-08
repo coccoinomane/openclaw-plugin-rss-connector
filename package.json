@@ -1,0 +1,25 @@
+{
+  "name": "openclaw-plugin-rss-connector",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Route-based RSS connector for OpenClaw cron/channel delivery.",
+  "type": "module",
+  "main": "index.js",
+  "openclaw": {
+    "extensions": [
+      "./index.js"
+    ]
+  },
+  "bin": {
+    "rss-connector": "./bin/rss-connector"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/coccoinomane/openclaw-plugin-rss-connector.git"
+  },
+  "homepage": "https://github.com/coccoinomane/openclaw-plugin-rss-connector#readme",
+  "bugs": {
+    "url": "https://github.com/coccoinomane/openclaw-plugin-rss-connector/issues"
+  }
+}

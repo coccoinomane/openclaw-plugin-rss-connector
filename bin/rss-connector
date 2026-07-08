@@ -1,0 +1,934 @@
+#!/usr/bin/env python3
+"""Route-based RSS connector for OpenClaw cron delivery.
+
+The external `feed` CLI owns feed fetching/parsing/cache. This connector owns
+route config, per-route seen cursors, digest formatting, and cron reconciliation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+PLUGIN_ID = "rss-connector"
+HOME = Path(os.environ.get("HOME") or os.environ.get("USERPROFILE") or str(Path.home()))
+OPENCLAW_HOME = Path(os.environ.get("OPENCLAW_HOME") or (HOME / ".openclaw"))
+STATE_DIR = Path(os.environ.get("OPENCLAW_RSS_STATE_DIR") or (OPENCLAW_HOME / "state" / PLUGIN_ID))
+ROUTES_PATH = STATE_DIR / "routes.json"
+ENGINE_DB = Path(os.environ.get("OPENCLAW_RSS_FEED_DB") or (STATE_DIR / "feed.db"))
+DEFAULT_WORKDIR = OPENCLAW_HOME / "workspace"
+DEFAULT_MAX_ITEMS = 10
+DEFAULT_CHAR_BUDGET = 1800
+DEFAULT_SCAN_LIMIT = 500
+CURSOR_KEEP = 10000
+NO_REPLY = "NO_REPLY"
+FEED_CANDIDATES = [
+    os.environ.get("OPENCLAW_RSS_FEED_BIN", ""),
+    str(OPENCLAW_HOME / "services" / PLUGIN_ID / "bin" / "feed"),
+    str(OPENCLAW_HOME / "bin" / "feed"),
+    str(OPENCLAW_HOME / "workspace" / "out" / "feed-eval-bin" / "feed"),
+    "/opt/homebrew/bin/feed",
+    "/usr/local/bin/feed",
+    "/usr/local/node24/bin/feed",
+]
+OPENCLAW_CANDIDATES = [
+    os.environ.get("OPENCLAW_BIN", ""),
+    "/usr/local/node24/bin/openclaw",
+    "/opt/homebrew/bin/openclaw",
+    "/usr/local/bin/openclaw",
+]
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def ensure_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def read_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    with path.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_json(path: Path, data: Any) -> None:
+    ensure_dir(path.parent)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def load_routes() -> dict[str, Any]:
+    data = read_json(ROUTES_PATH, {"version": 1, "engine": {"type": "feed", "dbPath": str(ENGINE_DB)}, "routes": {}})
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Invalid routes file: {ROUTES_PATH}")
+    data.setdefault("version", 1)
+    data.setdefault("engine", {"type": "feed", "dbPath": str(ENGINE_DB)})
+    data["engine"]["type"] = "feed"
+    data["engine"].setdefault("dbPath", str(ENGINE_DB))
+    data.setdefault("routes", {})
+    return data
+
+
+def save_routes(data: dict[str, Any]) -> None:
+    data["engine"] = {"type": "feed", "dbPath": str(ENGINE_DB)}
+    write_json(ROUTES_PATH, data)
+
+
+def route_dir(route_id: str) -> Path:
+    return STATE_DIR / "routes" / route_id
+
+
+def cursor_path(route_id: str) -> Path:
+    return route_dir(route_id) / "cursor.json"
+
+
+def runs_path(route_id: str) -> Path:
+    return route_dir(route_id) / "runs.jsonl"
+
+
+def load_cursor(route_id: str) -> dict[str, Any]:
+    data = read_json(cursor_path(route_id), {"version": 1, "routeId": route_id, "createdAt": now_iso(), "updatedAt": None, "seen": {}})
+    if not isinstance(data.get("seen"), dict):
+        data["seen"] = {}
+    data.setdefault("version", 1)
+    data.setdefault("routeId", route_id)
+    data.setdefault("createdAt", now_iso())
+    return data
+
+
+def save_cursor(route_id: str, cursor: dict[str, Any]) -> None:
+    cursor["updatedAt"] = now_iso()
+    seen = cursor.get("seen", {})
+    if isinstance(seen, dict) and len(seen) > CURSOR_KEEP:
+        ordered = sorted(seen.items(), key=lambda kv: kv[1].get("seenAt", ""), reverse=True)[:CURSOR_KEEP]
+        cursor["seen"] = dict(ordered)
+    write_json(cursor_path(route_id), cursor)
+
+
+def append_run_log(route_id: str, event: dict[str, Any]) -> None:
+    ensure_dir(runs_path(route_id).parent)
+    event.setdefault("ts", now_iso())
+    with runs_path(route_id).open("a", encoding="utf-8") as f:
+        f.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def valid_route_id(value: str) -> str:
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", value):
+        raise argparse.ArgumentTypeError("route id must be alphanumeric plus . _ - and max 80 chars")
+    return value
+
+
+def find_executable(name: str, candidates: list[str]) -> str | None:
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which(name)
+    if found:
+        return found
+    return None
+
+
+def feed_bin() -> str:
+    found = find_executable("feed", FEED_CANDIDATES)
+    if not found:
+        raise RuntimeError("feed CLI not found. Install odysseus0/feed or set OPENCLAW_RSS_FEED_BIN.")
+    return found
+
+
+def openclaw_bin() -> str:
+    found = find_executable("openclaw", OPENCLAW_CANDIDATES)
+    if not found:
+        raise RuntimeError("openclaw CLI not found")
+    return found
+
+
+def run_cmd(cmd: list[str], *, env: dict[str, str] | None = None, check: bool = True, capture: bool = True, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        cmd,
+        text=True,
+        capture_output=capture,
+        check=False,
+        env=env,
+        cwd=str(cwd) if cwd else None,
+    )
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"command failed ({proc.returncode}): {' '.join(cmd)}{(': ' + detail) if detail else ''}")
+    return proc
+
+
+def feed_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["HOME"] = str(HOME)
+    env["PATH"] = ":".join([
+        "/usr/local/node24/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/opt/homebrew/sbin",
+        "/usr/sbin",
+        "/sbin",
+        env.get("PATH", ""),
+    ])
+    return env
+
+
+def feed_json(args: list[str], *, check: bool = True) -> Any:
+    ensure_dir(ENGINE_DB.parent)
+    cmd = [feed_bin(), "--db", str(ENGINE_DB), "-o", "json", *args]
+    proc = run_cmd(cmd, env=feed_env(), check=check)
+    text = (proc.stdout or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"feed returned invalid JSON for {' '.join(args)}: {error}: {text[:500]}")
+
+
+def feed_version() -> str:
+    proc = run_cmd([feed_bin(), "--version"], env=feed_env(), check=False)
+    return (proc.stdout or proc.stderr or "").strip()
+
+
+def get_engine_feeds() -> list[dict[str, Any]]:
+    data = feed_json(["get", "feeds"], check=True)
+    return data if isinstance(data, list) else []
+
+
+def add_engine_feed(url: str) -> dict[str, Any]:
+    data = feed_json(["add", "feed", url], check=True)
+    if isinstance(data, dict) and isinstance(data.get("feed"), dict):
+        return data["feed"]
+    return {}
+
+
+def remove_engine_feed(feed_id: int) -> None:
+    feed_json(["remove", "feed", str(feed_id)], check=True)
+
+
+def fetch_engine() -> Any:
+    return feed_json(["fetch"], check=True)
+
+
+def get_entries(limit: int, *, no_fetch: bool = True, status: str = "all") -> list[dict[str, Any]]:
+    args = ["get", "entries", "--status", status, "--limit", str(limit)]
+    if no_fetch:
+        args.append("--no-fetch")
+    data = feed_json(args, check=True)
+    return data if isinstance(data, list) else []
+
+
+def stable_entry_identity(entry: dict[str, Any], feed_url: str | None = None) -> str:
+    # Prefer upstream GUID, then canonical URL. Include feed URL as a tie-breaker
+    # only for weak title/date fallback, so reposts with identical links dedupe.
+    guid = str(entry.get("guid") or "").strip()
+    url = str(entry.get("url") or entry.get("link") or "").strip()
+    if guid:
+        return f"guid:{guid}"
+    if url:
+        return f"url:{url}"
+    title = str(entry.get("title") or "").strip()
+    published = str(entry.get("published_at") or entry.get("pubDate") or "").strip()
+    return f"weak:{feed_url or entry.get('feed_id') or ''}:{title}:{published}"
+
+
+def cursor_key(entry: dict[str, Any], feed_url: str | None = None) -> str:
+    raw = stable_entry_identity(entry, feed_url)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def summarize_entry(entry: dict[str, Any], feed_url: str | None = None) -> dict[str, Any]:
+    raw = stable_entry_identity(entry, feed_url)
+    return {
+        "identity": raw[:1000],
+        "title": str(entry.get("title") or "").strip()[:300],
+        "url": str(entry.get("url") or entry.get("link") or "").strip()[:1000],
+        "guid": str(entry.get("guid") or "").strip()[:1000],
+        "feedId": entry.get("feed_id"),
+        "feedTitle": str(entry.get("feed_title") or "").strip()[:300],
+        "publishedAt": str(entry.get("published_at") or "").strip(),
+        "seenAt": now_iso(),
+    }
+
+
+def route_feed_urls(route: dict[str, Any]) -> set[str]:
+    return {str(feed.get("url") or "").strip() for feed in route.get("feeds", []) if feed.get("url")}
+
+
+def engine_feed_maps() -> tuple[dict[str, dict[str, Any]], dict[int, dict[str, Any]]]:
+    by_url: dict[str, dict[str, Any]] = {}
+    by_id: dict[int, dict[str, Any]] = {}
+    for feed in get_engine_feeds():
+        url = str(feed.get("url") or "").strip()
+        if url:
+            by_url[url] = feed
+        try:
+            by_id[int(feed.get("id"))] = feed
+        except Exception:
+            pass
+    return by_url, by_id
+
+
+def ensure_route_engine_feeds(route: dict[str, Any]) -> None:
+    by_url, _ = engine_feed_maps()
+    changed = False
+    for feed in route.get("feeds", []):
+        url = str(feed.get("url") or "").strip()
+        if not url:
+            continue
+        engine = by_url.get(url)
+        if not engine:
+            engine = add_engine_feed(url)
+            by_url[url] = engine
+        if engine:
+            if feed.get("engineFeedId") != engine.get("id"):
+                feed["engineFeedId"] = engine.get("id")
+                changed = True
+            if engine.get("title") and feed.get("title") != engine.get("title"):
+                feed["title"] = engine.get("title")
+                changed = True
+    if changed:
+        routes = load_routes()
+        rid = route.get("id")
+        if rid in routes["routes"]:
+            routes["routes"][rid] = route
+            save_routes(routes)
+
+
+def filter_route_entries(route: dict[str, Any], entries: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str | None]]:
+    urls = route_feed_urls(route)
+    by_url, by_id = engine_feed_maps()
+    route_ids = {int(feed["id"]) for url, feed in by_url.items() if url in urls and feed.get("id") is not None}
+    out: list[tuple[dict[str, Any], str | None]] = []
+    for entry in entries:
+        try:
+            fid = int(entry.get("feed_id"))
+        except Exception:
+            continue
+        if fid not in route_ids:
+            continue
+        feed_url = str(by_id.get(fid, {}).get("url") or "") or None
+        out.append((entry, feed_url))
+    return out
+
+
+def format_date(value: str) -> str:
+    if not value:
+        return ""
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.astimezone(dt.timezone(dt.timedelta(hours=2))).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return value[:16]
+
+
+def sanitize_text(value: str, limit: int | None = None) -> str:
+    text = re.sub(r"[\r\n\t]+", " ", str(value or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    # Reduce accidental pings/markdown surprises in channels.
+    text = text.replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
+    if limit and len(text) > limit:
+        text = text[: max(1, limit - 1)].rstrip() + "…"
+    return text
+
+
+def build_digest(route: dict[str, Any], new_entries: list[tuple[dict[str, Any], str | None]], total_new: int, *, max_items: int, char_budget: int) -> str:
+    route_id = route.get("id") or "rss"
+    title = route.get("name") or route_id
+    lines = [f"RSS {title}: {total_new} nuove entr{'y' if total_new == 1 else 'ies'}"]
+    if total_new > max_items:
+        lines[0] += f" (mostro le prime {max_items})"
+    lines.append("")
+    for index, (entry, _feed_url) in enumerate(new_entries[:max_items], start=1):
+        entry_title = sanitize_text(entry.get("title") or "(senza titolo)", 180)
+        feed_title = sanitize_text(entry.get("feed_title") or "RSS", 80)
+        published = format_date(str(entry.get("published_at") or ""))
+        url = str(entry.get("url") or entry.get("link") or "").strip()
+        meta = f" — {feed_title}"
+        if published:
+            meta += f", {published}"
+        lines.append(f"{index}. {entry_title}{meta}")
+        if url:
+            lines.append(f"   {url}")
+        summary = sanitize_text(entry.get("summary") or "", 220)
+        if summary:
+            lines.append(f"   {summary}")
+        lines.append("")
+    if total_new > max_items:
+        lines.append(f"…e altre {total_new - max_items} non mostrate in questo digest.")
+    text = "\n".join(lines).strip()
+    if len(text) <= char_budget:
+        return text + "\n"
+    # Trim summaries first by rebuilding compact form.
+    compact = [lines[0], ""]
+    for index, (entry, _feed_url) in enumerate(new_entries[:max_items], start=1):
+        entry_title = sanitize_text(entry.get("title") or "(senza titolo)", 150)
+        url = str(entry.get("url") or entry.get("link") or "").strip()
+        compact.append(f"{index}. {entry_title}")
+        if url:
+            compact.append(f"   {url}")
+    if total_new > max_items:
+        compact.append(f"…e altre {total_new - max_items}.")
+    text = "\n".join(compact).strip()
+    if len(text) > char_budget:
+        text = text[: max(1, char_budget - 1)].rstrip() + "…"
+    return text + "\n"
+
+
+def acquire_lock(route_id: str) -> Path | None:
+    lock = route_dir(route_id) / "run.lock"
+    ensure_dir(lock.parent)
+    try:
+        fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"pid": os.getpid(), "createdAt": now_iso()}) + "\n")
+        return lock
+    except FileExistsError:
+        try:
+            age = dt.datetime.now().timestamp() - lock.stat().st_mtime
+            if age > 3600:
+                lock.unlink()
+                return acquire_lock(route_id)
+        except Exception:
+            pass
+        return None
+
+
+def release_lock(lock: Path | None) -> None:
+    if not lock:
+        return
+    try:
+        lock.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def command_argv_for_route(route_id: str) -> list[str]:
+    return [str(Path(__file__).resolve()), "run", route_id]
+
+
+def create_cron(route: dict[str, Any]) -> str:
+    schedule = route.get("schedule") or {}
+    delivery = route.get("delivery") or {}
+    if not delivery.get("channel") or not delivery.get("to"):
+        raise RuntimeError("route delivery.channel and delivery.to are required before enabling")
+    cmd = [
+        openclaw_bin(), "cron", "create",
+        "--name", f"rss:{route['id']}",
+        "--description", f"RSS route {route['id']} via rss-connector",
+        "--command-argv", json.dumps(command_argv_for_route(route["id"]), ensure_ascii=False),
+        "--command-cwd", str(DEFAULT_WORKDIR),
+        "--timeout-seconds", "300",
+        "--output-max-bytes", "12000",
+        "--announce",
+        "--channel", str(delivery["channel"]),
+        "--to", str(delivery["to"]),
+        "--best-effort-deliver",
+        "--json",
+    ]
+    if schedule.get("kind") == "cron":
+        cmd.extend(["--cron", str(schedule["value"])])
+        if schedule.get("tz"):
+            cmd.extend(["--tz", str(schedule["tz"])])
+    else:
+        cmd.extend(["--every", str(schedule.get("value") or "1h")])
+    failure = route.get("failureDelivery") or {}
+    if failure.get("channel") and failure.get("to"):
+        cmd.extend([
+            "--failure-alert",
+            "--failure-alert-after", str(failure.get("after", 3)),
+            "--failure-alert-channel", str(failure["channel"]),
+            "--failure-alert-to", str(failure["to"]),
+        ])
+    proc = run_cmd(cmd, check=True, cwd=DEFAULT_WORKDIR)
+    try:
+        data = json.loads(proc.stdout)
+    except Exception as error:
+        raise RuntimeError(f"cron create returned non-JSON output: {error}: {proc.stdout[:1000]}")
+    cron_id = data.get("id") or data.get("job", {}).get("id") or data.get("jobId")
+    if not cron_id:
+        raise RuntimeError(f"could not find cron id in create output: {proc.stdout[:1000]}")
+    return str(cron_id)
+
+
+def cron_disable(cron_id: str) -> None:
+    run_cmd([openclaw_bin(), "cron", "disable", cron_id], check=True, cwd=DEFAULT_WORKDIR)
+
+
+def cron_enable(cron_id: str) -> None:
+    run_cmd([openclaw_bin(), "cron", "enable", cron_id], check=True, cwd=DEFAULT_WORKDIR)
+
+
+def cron_remove(cron_id: str) -> None:
+    run_cmd([openclaw_bin(), "cron", "remove", cron_id], check=False, cwd=DEFAULT_WORKDIR)
+
+
+def cron_get(cron_id: str) -> dict[str, Any] | None:
+    proc = run_cmd([openclaw_bin(), "cron", "get", cron_id, "--json"], check=False, cwd=DEFAULT_WORKDIR)
+    if proc.returncode != 0:
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except Exception:
+        return None
+
+
+def output(data: Any, *, json_mode: bool = False) -> None:
+    if json_mode:
+        print(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True))
+    elif isinstance(data, str):
+        print(data)
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def require_route(routes: dict[str, Any], route_id: str) -> dict[str, Any]:
+    route = routes.get("routes", {}).get(route_id)
+    if not route:
+        raise RuntimeError(f"route not found: {route_id}")
+    return route
+
+
+def cmd_route_create(args: argparse.Namespace) -> None:
+    data = load_routes()
+    routes = data["routes"]
+    if args.id in routes:
+        raise RuntimeError(f"route already exists: {args.id}")
+    if args.every and args.cron:
+        raise RuntimeError("use either --every or --cron, not both")
+    schedule = {"kind": "cron" if args.cron else "every", "value": args.cron or args.every or "1h"}
+    if args.tz:
+        schedule["tz"] = args.tz
+    route = {
+        "id": args.id,
+        "name": args.id,
+        "feeds": [],
+        "schedule": schedule,
+        "delivery": {"channel": args.channel or None, "to": args.to or None},
+        "output": {"maxItems": int(args.max_items or DEFAULT_MAX_ITEMS), "charBudget": int(args.char_budget or DEFAULT_CHAR_BUDGET)},
+        "mode": "deterministic",
+        "enabled": False,
+        "cronJobId": None,
+        "createdAt": now_iso(),
+        "updatedAt": now_iso(),
+    }
+    routes[args.id] = route
+    save_routes(data)
+    ensure_dir(route_dir(args.id))
+    save_cursor(args.id, load_cursor(args.id))
+    if args.enable:
+        route["cronJobId"] = create_cron(route)
+        route["enabled"] = True
+        route["updatedAt"] = now_iso()
+        save_routes(data)
+    print(f"created route {args.id}{' and enabled cron ' + route['cronJobId'] if route.get('enabled') else ' (disabled)'}")
+
+
+def cmd_route_list(args: argparse.Namespace) -> None:
+    data = load_routes()
+    rows = []
+    for rid, route in sorted(data["routes"].items()):
+        cursor = load_cursor(rid)
+        rows.append({
+            "id": rid,
+            "enabled": bool(route.get("enabled")),
+            "feeds": len(route.get("feeds", [])),
+            "seen": len(cursor.get("seen", {})),
+            "schedule": route.get("schedule"),
+            "delivery": route.get("delivery"),
+            "cronJobId": route.get("cronJobId"),
+        })
+    if args.json:
+        output(rows, json_mode=True)
+        return
+    if not rows:
+        print("No RSS routes configured.")
+        return
+    for row in rows:
+        target = row["delivery"].get("to") if isinstance(row.get("delivery"), dict) else None
+        print(f"{row['id']}\t{'enabled' if row['enabled'] else 'disabled'}\tfeeds={row['feeds']}\tseen={row['seen']}\tcron={row.get('cronJobId') or '-'}\ttarget={target or '-'}")
+
+
+def cmd_route_show(args: argparse.Namespace) -> None:
+    data = load_routes()
+    route = require_route(data, args.id)
+    cursor = load_cursor(args.id)
+    payload = {"route": route, "cursor": {"path": str(cursor_path(args.id)), "seenCount": len(cursor.get("seen", {})), "updatedAt": cursor.get("updatedAt")}}
+    if route.get("cronJobId"):
+        payload["cron"] = cron_get(route["cronJobId"])
+    output(payload, json_mode=args.json)
+
+
+def cmd_route_enable(args: argparse.Namespace) -> None:
+    data = load_routes()
+    route = require_route(data, args.id)
+    cron_id = route.get("cronJobId")
+    if cron_id and cron_get(str(cron_id)):
+        cron_enable(str(cron_id))
+    else:
+        cron_id = create_cron(route)
+        route["cronJobId"] = cron_id
+    route["enabled"] = True
+    route["updatedAt"] = now_iso()
+    save_routes(data)
+    print(f"enabled route {args.id}; cron={cron_id}")
+
+
+def cmd_route_disable(args: argparse.Namespace) -> None:
+    data = load_routes()
+    route = require_route(data, args.id)
+    if route.get("cronJobId"):
+        cron_disable(str(route["cronJobId"]))
+    route["enabled"] = False
+    route["updatedAt"] = now_iso()
+    save_routes(data)
+    print(f"disabled route {args.id}")
+
+
+def cmd_route_delete(args: argparse.Namespace) -> None:
+    data = load_routes()
+    route = require_route(data, args.id)
+    if route.get("cronJobId"):
+        cron_remove(str(route["cronJobId"]))
+    del data["routes"][args.id]
+    save_routes(data)
+    if args.purge and route_dir(args.id).exists():
+        shutil.rmtree(route_dir(args.id))
+    print(f"deleted route {args.id}{' and purged state' if args.purge else ''}")
+
+
+def cmd_feed_add(args: argparse.Namespace) -> None:
+    data = load_routes()
+    route = require_route(data, args.route)
+    url = args.url.strip()
+    if not route.get("feeds"):
+        route["feeds"] = []
+    if any(str(feed.get("url")) == url for feed in route["feeds"]):
+        print(f"feed already present in route {args.route}: {url}")
+        return
+    by_url, _ = engine_feed_maps()
+    engine = by_url.get(url) or add_engine_feed(url)
+    # add feed already fetches; fetch all again is cheap and gives fresh DB state.
+    try:
+        fetch_engine()
+    except Exception:
+        # The add may already have succeeded; surface the error after saving route feed.
+        pass
+    feed_record = {"url": url, "title": engine.get("title") or None, "engineFeedId": engine.get("id"), "addedAt": now_iso()}
+    route["feeds"].append(feed_record)
+    route["updatedAt"] = now_iso()
+    data["routes"][args.route] = route
+    save_routes(data)
+
+    # Bootstrap: mark current cached entries as seen, except optional latest N backfill.
+    backfill = max(0, int(args.backfill or 0))
+    cursor = load_cursor(args.route)
+    entries = filter_route_entries(route, get_entries(DEFAULT_SCAN_LIMIT, no_fetch=True, status="all"))
+    # Keep feed-specific only, sorted as feed returns (newest first).
+    specific = [(entry, feed_url) for entry, feed_url in entries if feed_url == url]
+    to_mark = specific[backfill:] if backfill else specific
+    for entry, feed_url in to_mark:
+        key = cursor_key(entry, feed_url)
+        cursor["seen"][key] = summarize_entry(entry, feed_url)
+    cursor.setdefault("bootstrap", {})[url] = {"at": now_iso(), "seenCount": len(to_mark), "backfill": backfill}
+    save_cursor(args.route, cursor)
+    print(f"added feed to {args.route}: {url}; bootstrapped_seen={len(to_mark)}; backfill={backfill}")
+
+
+def cmd_feed_remove(args: argparse.Namespace) -> None:
+    data = load_routes()
+    route = require_route(data, args.route)
+    target = args.url_or_id.strip()
+    removed: list[dict[str, Any]] = []
+    kept: list[dict[str, Any]] = []
+    for feed in route.get("feeds", []):
+        if str(feed.get("url")) == target or str(feed.get("engineFeedId")) == target:
+            removed.append(feed)
+        else:
+            kept.append(feed)
+    if not removed:
+        raise RuntimeError(f"feed not found in route {args.route}: {target}")
+    route["feeds"] = kept
+    route["updatedAt"] = now_iso()
+    save_routes(data)
+    if not args.keep_engine:
+        remaining_urls = {str(f.get("url")) for r in data["routes"].values() for f in r.get("feeds", [])}
+        by_url, _ = engine_feed_maps()
+        for feed in removed:
+            url = str(feed.get("url") or "")
+            if url and url not in remaining_urls and url in by_url:
+                try:
+                    remove_engine_feed(int(by_url[url]["id"]))
+                except Exception as error:
+                    print(f"warning: could not remove engine feed {url}: {error}", file=sys.stderr)
+    print(f"removed {len(removed)} feed(s) from {args.route}")
+
+
+def cmd_feed_list(args: argparse.Namespace) -> None:
+    data = load_routes()
+    route = require_route(data, args.route)
+    feeds = route.get("feeds", [])
+    if args.json:
+        output(feeds, json_mode=True)
+        return
+    if not feeds:
+        print(f"No feeds in route {args.route}.")
+        return
+    for feed in feeds:
+        print(f"{feed.get('engineFeedId') or '-'}\t{feed.get('title') or '-'}\t{feed.get('url')}")
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    data = load_routes()
+    route = require_route(data, args.route)
+    max_items = int(args.max_items or route.get("output", {}).get("maxItems") or DEFAULT_MAX_ITEMS)
+    char_budget = int(route.get("output", {}).get("charBudget") or DEFAULT_CHAR_BUDGET)
+    lock = None if args.dry_run else acquire_lock(args.route)
+    if lock is None and not args.dry_run:
+        print(NO_REPLY)
+        append_run_log(args.route, {"event": "locked", "ok": True})
+        return
+    try:
+        ensure_route_engine_feeds(route)
+        if not args.no_fetch:
+            fetch_engine()
+        cursor = load_cursor(args.route)
+        entries = filter_route_entries(route, get_entries(DEFAULT_SCAN_LIMIT, no_fetch=True, status="all"))
+        unseen: list[tuple[dict[str, Any], str | None]] = []
+        for entry, feed_url in entries:
+            key = cursor_key(entry, feed_url)
+            if key not in cursor["seen"]:
+                unseen.append((entry, feed_url))
+        if args.json:
+            output({"route": args.route, "newCount": len(unseen), "dryRun": bool(args.dry_run), "items": [entry for entry, _ in unseen[:max_items]]}, json_mode=True)
+        elif not unseen:
+            print(NO_REPLY)
+        else:
+            if not args.dry_run:
+                for entry, feed_url in unseen:
+                    cursor["seen"][cursor_key(entry, feed_url)] = summarize_entry(entry, feed_url)
+                save_cursor(args.route, cursor)
+            sys.stdout.write(build_digest(route, unseen, len(unseen), max_items=max_items, char_budget=char_budget))
+        append_run_log(args.route, {"event": "run", "ok": True, "newCount": len(unseen), "dryRun": bool(args.dry_run), "feeds": len(route.get("feeds", []))})
+    except Exception as error:
+        append_run_log(args.route, {"event": "run", "ok": False, "error": str(error), "dryRun": bool(args.dry_run)})
+        raise
+    finally:
+        release_lock(lock)
+
+
+def build_status() -> dict[str, Any]:
+    data = load_routes()
+    rows = []
+    for rid, route in sorted(data["routes"].items()):
+        cursor = load_cursor(rid)
+        rows.append({
+            "id": rid,
+            "enabled": bool(route.get("enabled")),
+            "feeds": route.get("feeds", []),
+            "seenCount": len(cursor.get("seen", {})),
+            "cursorPath": str(cursor_path(rid)),
+            "schedule": route.get("schedule"),
+            "delivery": route.get("delivery"),
+            "cronJobId": route.get("cronJobId"),
+        })
+    return {"stateDir": str(STATE_DIR), "engineDb": str(ENGINE_DB), "routes": rows}
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    status = build_status()
+    if args.json:
+        output(status, json_mode=True)
+        return
+    print(f"RSS Connector state: {status['stateDir']}")
+    print(f"Engine DB: {status['engineDb']}")
+    if not status["routes"]:
+        print("No routes configured.")
+        return
+    for row in status["routes"]:
+        print(f"- {row['id']}: {'enabled' if row['enabled'] else 'disabled'}, feeds={len(row['feeds'])}, seen={row['seenCount']}, cron={row.get('cronJobId') or '-'}")
+
+
+def reconcile(*, fix: bool = False) -> dict[str, Any]:
+    data = load_routes()
+    findings = []
+    changed = False
+    for rid, route in data["routes"].items():
+        cron_id = route.get("cronJobId")
+        cron = cron_get(str(cron_id)) if cron_id else None
+        if route.get("enabled") and not cron:
+            findings.append({"route": rid, "issue": "enabled route missing cron", "fixable": True})
+            if fix:
+                route["cronJobId"] = create_cron(route)
+                changed = True
+        elif (not route.get("enabled")) and cron:
+            findings.append({"route": rid, "issue": "disabled route has cron job", "cronJobId": cron_id, "fixable": True})
+            if fix:
+                cron_disable(str(cron_id))
+        elif cron:
+            findings.append({"route": rid, "issue": "ok", "cronJobId": cron_id})
+        else:
+            findings.append({"route": rid, "issue": "ok-disabled"})
+    if changed:
+        save_routes(data)
+    return {"ok": all(item["issue"].startswith("ok") for item in findings), "fixed": fix, "findings": findings}
+
+
+def cmd_reconcile(args: argparse.Namespace) -> None:
+    result = reconcile(fix=args.fix)
+    if args.json:
+        output(result, json_mode=True)
+    else:
+        for finding in result["findings"]:
+            print(f"{finding['route']}: {finding['issue']}{' (fixed)' if args.fix and finding.get('fixable') else ''}")
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    feed = None
+    feed_ver = None
+    feed_error = None
+    try:
+        feed = feed_bin()
+        if args.check_feed:
+            feed_ver = feed_version()
+    except Exception as error:
+        feed_error = str(error)
+    routes = load_routes()
+    rec = reconcile(fix=args.fix)
+    payload = {
+        "ok": not feed_error and rec["ok"],
+        "stateDir": str(STATE_DIR),
+        "routesPath": str(ROUTES_PATH),
+        "engineDb": str(ENGINE_DB),
+        "feedBin": feed,
+        "feedVersion": feed_ver,
+        "feedError": feed_error,
+        "routes": len(routes.get("routes", {})),
+        "reconcile": rec,
+    }
+    if args.json:
+        output(payload, json_mode=True)
+        return
+    print("RSS Connector doctor")
+    print(f"- State dir: {STATE_DIR} ({'present' if STATE_DIR.exists() else 'missing'})")
+    print(f"- Routes file: {ROUTES_PATH} ({'present' if ROUTES_PATH.exists() else 'missing'})")
+    print(f"- Engine DB: {ENGINE_DB} ({'present' if ENGINE_DB.exists() else 'missing'})")
+    print(f"- feed CLI: {feed or 'missing'}")
+    if feed_ver:
+        print(f"  {feed_ver}")
+    if feed_error:
+        print(f"  error: {feed_error}")
+    print(f"- Routes: {len(routes.get('routes', {}))}")
+    for finding in rec["findings"]:
+        print(f"  {finding['route']}: {finding['issue']}")
+    if feed_error:
+        sys.exit(1)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="rss-connector", description="Route-based RSS connector for OpenClaw")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    doctor = sub.add_parser("doctor")
+    doctor.add_argument("--fix", action="store_true")
+    doctor.add_argument("--check-feed", action="store_true")
+    doctor.add_argument("--json", action="store_true")
+    doctor.set_defaults(func=cmd_doctor)
+
+    status = sub.add_parser("status")
+    status.add_argument("--json", action="store_true")
+    status.set_defaults(func=cmd_status)
+
+    rec = sub.add_parser("reconcile")
+    rec.add_argument("--fix", action="store_true")
+    rec.add_argument("--json", action="store_true")
+    rec.set_defaults(func=cmd_reconcile)
+
+    run = sub.add_parser("run")
+    run.add_argument("route", type=valid_route_id)
+    run.add_argument("--dry-run", action="store_true")
+    run.add_argument("--no-fetch", action="store_true")
+    run.add_argument("--max-items")
+    run.add_argument("--json", action="store_true")
+    run.set_defaults(func=cmd_run)
+
+    route = sub.add_parser("route")
+    route_sub = route.add_subparsers(dest="route_command", required=True)
+    create = route_sub.add_parser("create")
+    create.add_argument("id", type=valid_route_id)
+    create.add_argument("--every")
+    create.add_argument("--cron")
+    create.add_argument("--tz")
+    create.add_argument("--channel")
+    create.add_argument("--to")
+    create.add_argument("--max-items")
+    create.add_argument("--char-budget")
+    create.add_argument("--enable", action="store_true")
+    create.set_defaults(func=cmd_route_create)
+    list_cmd = route_sub.add_parser("list")
+    list_cmd.add_argument("--json", action="store_true")
+    list_cmd.set_defaults(func=cmd_route_list)
+    show = route_sub.add_parser("show")
+    show.add_argument("id", type=valid_route_id)
+    show.add_argument("--json", action="store_true")
+    show.set_defaults(func=cmd_route_show)
+    enable = route_sub.add_parser("enable")
+    enable.add_argument("id", type=valid_route_id)
+    enable.set_defaults(func=cmd_route_enable)
+    disable = route_sub.add_parser("disable")
+    disable.add_argument("id", type=valid_route_id)
+    disable.set_defaults(func=cmd_route_disable)
+    delete = route_sub.add_parser("delete")
+    delete.add_argument("id", type=valid_route_id)
+    delete.add_argument("--purge", action="store_true")
+    delete.set_defaults(func=cmd_route_delete)
+
+    feed = sub.add_parser("feed")
+    feed_sub = feed.add_subparsers(dest="feed_command", required=True)
+    add = feed_sub.add_parser("add")
+    add.add_argument("route", type=valid_route_id)
+    add.add_argument("url")
+    add.add_argument("--backfill", default="0")
+    add.set_defaults(func=cmd_feed_add)
+    remove = feed_sub.add_parser("remove")
+    remove.add_argument("route", type=valid_route_id)
+    remove.add_argument("url_or_id")
+    remove.add_argument("--keep-engine", action="store_true")
+    remove.set_defaults(func=cmd_feed_remove)
+    flist = feed_sub.add_parser("list")
+    flist.add_argument("route", type=valid_route_id)
+    flist.add_argument("--json", action="store_true")
+    flist.set_defaults(func=cmd_feed_list)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        args.func(args)
+        return 0
+    except Exception as error:
+        print(f"rss-connector: error: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
