@@ -2,12 +2,19 @@
   "id": "rss-connector",
   "name": "RSS Connector",
   "description": "Route-based RSS connector using OpenClaw cron/channel delivery.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
     "properties": {}
   },
+  "cliCommands": [
+    {
+      "name": "rss",
+      "description": "Manage route-based RSS digests delivered by OpenClaw cron",
+      "hasSubcommands": true
+    }
+  ],
   "commandAliases": [
     {
       "name": "rss"

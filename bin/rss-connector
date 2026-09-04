@@ -490,6 +490,18 @@ def cron_get(cron_id: str) -> dict[str, Any] | None:
         return None
 
 
+def cron_enabled_state(cron: dict[str, Any]) -> bool | None:
+    """Return the scheduler's enabled state, preserving old CLI output compatibility."""
+    if not isinstance(cron, dict):
+        return None
+    if isinstance(cron.get("enabled"), bool):
+        return cron["enabled"]
+    nested = cron.get("job")
+    if isinstance(nested, dict) and isinstance(nested.get("enabled"), bool):
+        return nested["enabled"]
+    return None
+
+
 def output(data: Any, *, json_mode: bool = False) -> None:
     if json_mode:
         print(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True))
@@ -773,15 +785,23 @@ def reconcile(*, fix: bool = False) -> dict[str, Any]:
     for rid, route in data["routes"].items():
         cron_id = route.get("cronJobId")
         cron = cron_get(str(cron_id)) if cron_id else None
+        cron_enabled = cron_enabled_state(cron) if cron else None
         if route.get("enabled") and not cron:
             findings.append({"route": rid, "issue": "enabled route missing cron", "fixable": True})
             if fix:
                 route["cronJobId"] = create_cron(route)
                 changed = True
-        elif (not route.get("enabled")) and cron:
-            findings.append({"route": rid, "issue": "disabled route has cron job", "cronJobId": cron_id, "fixable": True})
+        elif route.get("enabled") and cron_enabled is False:
+            findings.append({"route": rid, "issue": "enabled route has disabled cron job", "cronJobId": cron_id, "fixable": True})
             if fix:
-                cron_disable(str(cron_id))
+                cron_enable(str(cron_id))
+        elif (not route.get("enabled")) and cron:
+            if cron_enabled is False:
+                findings.append({"route": rid, "issue": "ok-disabled", "cronJobId": cron_id})
+            else:
+                findings.append({"route": rid, "issue": "disabled route has enabled or unknown cron job", "cronJobId": cron_id, "fixable": True})
+                if fix:
+                    cron_disable(str(cron_id))
         elif cron:
             findings.append({"route": rid, "issue": "ok", "cronJobId": cron_id})
         else:
